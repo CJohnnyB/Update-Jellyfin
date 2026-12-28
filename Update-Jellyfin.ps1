@@ -25,11 +25,14 @@
 .PARAMETER ServiceName
     Name of the Jellyfin Windows service.
 
-.PARAMETER LogDirectory
-    Directory for log files. Created if it does not exist.
+.PARAMETER WorkDirectory
+    Working directory for the updater. Logs, backups and lock file will use this directory. Created if it does not exist.
 
-.PARAMETER HealthCheckUrl
-    URL to probe after update to verify Jellyfin is responding.
+.PARAMETER JellyfinEndpoint
+    URL for the Jellyfin instance.
+
+.PARAMETER ApiKey
+    Optional APIKey to access the Jellyfin instance API commands. This is only needed to check for active sessions and updated plugins
 
 .PARAMETER HealthCheckTimeoutSeconds
     Maximum seconds to wait for Jellyfin to respond after update.
@@ -102,10 +105,11 @@ param(
     [string]$ServiceName = 'JellyfinServer',
 
     [ValidateNotNullOrEmpty()]
-    [string]$LogDirectory = "${env:ProgramData}\Jellyfin\UpdateLogs",
+    [string]$WorkDirectory = "${env:ProgramData}\Jellyfin",
 
     [ValidateNotNullOrEmpty()]
-    [string]$HealthCheckUrl = 'http://localhost:8096/health',
+    [ValidatePattern('(?i)\b((?:https?:\/|www\d{0,3}[.]|[a-z0-9.\-]+[.][a-z]{2,4}\/)(?:[^\s()<>]+|\(([^\s()<>]+|(\([^\s()<>]+\)))*\))+(?:\(([^\s()<>]+|(\([^\s()<>]+\)))*\)|[^\s`!()\[\]{};:''".,<>?«»“”‘’]))')]
+    [string]$JellyfinEndpoint = 'http://localhost:8096',
 
     [ValidateRange(30, 600)]
     [int]$HealthCheckTimeoutSeconds = 120,
@@ -125,7 +129,9 @@ param(
 
     [string]$PushoverApiToken,
 
-    [string]$PushoverDevice
+    [string]$PushoverDevice,
+
+    [string]$ApiKey
 )
 
 Set-StrictMode -Version Latest
@@ -181,8 +187,10 @@ if (Test-Path $Script:ConfigPath) {
 
 $Script:GitHubApiUrl     = 'https://api.github.com/repos/jellyfin/jellyfin/releases/latest'
 $Script:RepoBaseUrl      = 'https://repo.jellyfin.org/files/server/windows'
-$Script:BackupRoot       = Join-Path $env:ProgramData 'Jellyfin\UpdateBackups'
-$Script:LockFile         = Join-Path $env:ProgramData 'Jellyfin\update.lock'
+$Script:LogDirectory     = Join-Path $WorkDirectory 'UpdateLog'
+$Script:BackupRoot       = Join-Path $WorkDirectory 'UpdateBackups'
+$Script:LockFile         = Join-Path $WorkDirectory 'update.lock'
+$Script:HealthCheckResource   = "health"
 $Script:MinDiskSpaceGB   = 2
 $Script:MinZipSizeMB     = 50    # Sanity check: real ZIP is ~160MB
 $Script:UserAgent        = 'Jellyfin-AutoUpdater/1.0 (PowerShell)'
@@ -190,7 +198,7 @@ $Script:UserAgent        = 'Jellyfin-AutoUpdater/1.0 (PowerShell)'
 # Exit codes for Task Scheduler visibility
 enum ExitCode {
     Success            = 0
-    AlreadyUpToDate    = 0
+    AlreadyUpToDate    = 4
     ConcurrentRun      = 1
     PreFlightFailed    = 2
     DownloadFailed     = 3
@@ -198,6 +206,7 @@ enum ExitCode {
     InstallFailed      = 6
     RollbackPerformed  = 7
     HealthCheckFailed  = 8
+    ServiceStartFailed = 9
     UnhandledError     = 99
 }
 
@@ -206,15 +215,15 @@ enum ExitCode {
 #region -- Logging ------------------------------------------------------------
 
 function Initialize-Logging {
-    if (-not (Test-Path $LogDirectory)) {
-        New-Item -Path $LogDirectory -ItemType Directory -Force | Out-Null
+    if (-not (Test-Path $Script:LogDirectory)) {
+        New-Item -Path $Script:LogDirectory -ItemType Directory -Force | Out-Null
     }
 
     $timestamp = Get-Date -Format 'yyyyMMdd_HHmmss'
-    $Script:LogFile = Join-Path $LogDirectory "JellyfinUpdate_$timestamp.log"
+    $Script:LogFile = Join-Path $Script:LogDirectory "JellyfinUpdate_$timestamp.log"
 
     # Rotate old logs
-    Get-ChildItem -Path $LogDirectory -Filter '*.log' -File |
+    Get-ChildItem -Path $Script:LogDirectory -Filter '*.log' -File |
         Sort-Object LastWriteTime -Descending |
         Select-Object -Skip $MaxLogFiles |
         Remove-Item -Force -ErrorAction SilentlyContinue
@@ -358,12 +367,132 @@ function Exit-UpdateLock {
 
 #endregion
 
+#region -- Jellyfin API Calls -------------------------------------------------
+
+$jellyfinNonRetriableErrorCodes = 401,404,405
+
+function Invoke-JellyfinMethod{
+    param(
+        [Parameter(Mandatory)]
+        [string]$Resource,
+
+        [ValidateRange(1, 20)]
+        [int]$MaxRetries = 3
+    )
+
+    $headers = @{}
+
+    if ($ApiKey) {
+        $headers['Authorization'] = "MediaBrowser Token=""$ApiKey"""
+    }
+
+    $uri = "$JellyfinEndpoint/$Resource"
+
+    $response = $null
+    $resultError = $null
+    $attempt=0
+
+    $pollInterval = if ($MaxRetries -gt 1) { 5 } else {0}
+
+    do {
+        $attempt++
+        try {
+            $response = Invoke-RestMethod -Uri $uri -Headers $headers -TimeoutSec 10 -ErrorAction Stop -ErrorVariable "resultError"
+            break
+        }
+        catch {
+            if ($resultError.InnerException -and $resultError.InnerException.GetType().Name -eq "HttpResponseException") {
+                $statusCode = $resultError.InnerException.StatusCode.value__
+                Write-UpdateLog "Jellyfin API call attempt $attempt/$maxRetries failed (HTTP $statusCode, URI $uri): $resultError.InnerException" -Level ERROR
+
+                if ($statusCode -in $jellyfinNonRetriableErrorCodes) {
+                    throw $resultError.InnerException
+                }
+                $response = $resultError.InnerException.Response.Content.Body
+            }
+            else {
+                Write-UpdateLog "Jellyfin API call attempt $attempt/$maxRetries failed: $resultError.InnerException" -Level ERROR
+            }
+
+            Start-Sleep -Seconds $pollInterval
+        }
+    }
+    while ($attempt -lt $maxRetries)
+
+    return $response
+}
+
+function Test-PluginsUpdated {
+    if (-not $JellyfinEndpoint -or -not $ApiKey) {
+        return $false
+    }
+
+    $response = Invoke-JellyfinMethod -Resource "Plugins"
+    return $response.Where({$_.Status -eq 'Restart'}).Count -gt 0
+}
+
+#region -- Health Check -------------------------------------------------------
+
+function Test-JellyfinHealth {
+    Write-UpdateLog "Performing health check against $JellyfinUrl/$Script:HealthCheckResource (timeout: ${HealthCheckTimeoutSeconds}s)..."
+
+    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
+    $pollInterval = 5
+
+    while ($stopwatch.Elapsed.TotalSeconds -lt $HealthCheckTimeoutSeconds) {
+        try {
+            $response = Invoke-JellyfinMethod -Resource $Script:HealthCheckResource -MaxRetries 0
+            $body = $response.Trim()
+
+            if ($body) {
+                if ($body -eq 'Healthy') {
+                    Write-UpdateLog "Health check passed (HTTP 200, body='Healthy') after $([math]::Round($stopwatch.Elapsed.TotalSeconds))s" -Level SUCCESS
+                    return $true
+                }
+                Write-UpdateLog "Health check with unexpected body: '$body', retrying..." -Level WARN
+            }
+            else {
+                Write-UpdateLog "Health check with no body, retrying..." -Level WARN
+            }
+        }
+        catch {
+            $elapsed = [math]::Round($stopwatch.Elapsed.TotalSeconds)
+            Write-UpdateLog "Health check not ready (${elapsed}s elapsed): $($_.Exception.Message)" -Level WARN
+        }
+
+        Start-Sleep -Seconds $pollInterval
+    }
+
+    $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    Write-UpdateLog "Health check FAILED after ${HealthCheckTimeoutSeconds}s. Service status: $($service.Status)" -Level ERROR
+    return $false
+}
+
+#endregion
+
+#endregion
+
 #region -- Pre-Flight Checks --------------------------------------------------
 
 function Test-PreFlightChecks {
     Write-UpdateLog '-- Pre-flight checks --'
 
-    # 1. Service exists
+    # 1. Active sessions playing
+    if ($JellyfinEndpoint -and $ApiKey) {
+        $activeSessions = Invoke-JellyfinMethod -Resource "Sessions"
+        Write-UpdateLog "Sessions Object: $activeSessions"
+        if ($activeSessions) {
+            Write-UpdateLog "$activeSessions" -Level INFO
+            Write-UpdateLog "There are currently active sessions playing content from jellyfin instance in $JellyfinEndpoint" -Level WARN
+            return $false
+        }
+        Write-UpdateLog "No active sessions for endpoint $JellyfinEndpoint"
+    }
+    else {
+        Write-UpdateLog "Jellyfin Endpoint connection data not provided, ignoring active sessions check"
+    }
+
+    # 2. Service exists
     $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if (-not $service) {
         Write-UpdateLog "Service '$ServiceName' not found. Available Jellyfin-like services: $(
@@ -373,14 +502,14 @@ function Test-PreFlightChecks {
     }
     Write-UpdateLog "Service '$ServiceName' found (Status: $($service.Status))"
 
-    # 2. Install path exists
+    # 3. Install path exists
     if (-not (Test-Path $InstallPath)) {
         Write-UpdateLog "Install path not found: $InstallPath" -Level ERROR
         return $false
     }
     Write-UpdateLog "Install path verified: $InstallPath"
 
-    # 3. Disk space on system drive
+    # 4. Disk space on system drive
     $systemDrive = $env:SystemDrive
     $disk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$systemDrive'" -ErrorAction SilentlyContinue
     if (-not $disk) {
@@ -394,7 +523,7 @@ function Test-PreFlightChecks {
     }
     Write-UpdateLog "Disk space OK: ${freeSpaceGB}GB free on $systemDrive"
 
-    # 4. Internet connectivity
+    # 5. Internet connectivity
     foreach ($hostname in @('api.github.com', 'repo.jellyfin.org')) {
         try {
             $null = [System.Net.Dns]::GetHostAddresses($hostname)
@@ -627,6 +756,11 @@ function Get-PortableZip {
 #region -- Service Management -------------------------------------------------
 
 function Stop-JellyfinService {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ServiceName
+    )
+
     $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
     if (-not $service -or $service.Status -eq 'Stopped') {
         Write-UpdateLog 'Service is already stopped'
@@ -684,6 +818,11 @@ function Stop-JellyfinService {
 }
 
 function Start-JellyfinService {
+    param(
+        [Parameter(Mandatory)]
+        [string]$ServiceName
+    )
+
     Write-UpdateLog "Starting service '$ServiceName'..."
 
     $maxRetries = 3
@@ -733,7 +872,7 @@ function New-InstallationBackup {
             '/NP'
             '/NDL'
             '/NFL'
-            '/LOG+:' + (Join-Path $LogDirectory "robocopy_backup_$timestamp.log")
+            '/LOG+:' + (Join-Path $Script:LogDirectory "robocopy_backup_$timestamp.log")
         )
 
         $null = & robocopy @robocopyArgs
@@ -791,7 +930,7 @@ function Restore-FromBackup {
             '/NP'
             '/NDL'
             '/NFL'
-            '/LOG+:' + (Join-Path $LogDirectory "robocopy_rollback_$timestamp.log")
+            '/LOG+:' + (Join-Path $Script:LogDirectory "robocopy_rollback_$timestamp.log")
         )
 
         $null = & robocopy @robocopyArgs
@@ -871,7 +1010,7 @@ function Install-JellyfinUpdate {
             '/NP'
             '/NDL'
             '/NFL'
-            '/LOG+:' + (Join-Path $LogDirectory "robocopy_install_$timestamp.log")
+            '/LOG+:' + (Join-Path $Script:LogDirectory "robocopy_install_$timestamp.log")
         )
 
         $null = & robocopy @robocopyArgs
@@ -902,44 +1041,6 @@ function Install-JellyfinUpdate {
             Remove-Item $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
         }
     }
-}
-
-#endregion
-
-#region -- Health Check -------------------------------------------------------
-
-function Test-JellyfinHealth {
-    Write-UpdateLog "Performing health check against $HealthCheckUrl (timeout: ${HealthCheckTimeoutSeconds}s)..."
-
-    $stopwatch = [System.Diagnostics.Stopwatch]::StartNew()
-    $pollInterval = 5
-
-    while ($stopwatch.Elapsed.TotalSeconds -lt $HealthCheckTimeoutSeconds) {
-        try {
-            $response = Invoke-WebRequest -Uri $HealthCheckUrl -UseBasicParsing -TimeoutSec 10 -ErrorAction Stop
-            if ($response.StatusCode -eq 200) {
-                $body = $response.Content.Trim()
-                if ($body -eq 'Healthy') {
-                    Write-UpdateLog "Health check passed (HTTP 200, body='Healthy') after $([math]::Round($stopwatch.Elapsed.TotalSeconds))s" -Level SUCCESS
-                    return $true
-                }
-                Write-UpdateLog "Health check HTTP 200 but unexpected body: '$body', retrying..." -Level WARN
-            }
-            else {
-                Write-UpdateLog "Health check returned HTTP $($response.StatusCode), retrying..." -Level WARN
-            }
-        }
-        catch {
-            $elapsed = [math]::Round($stopwatch.Elapsed.TotalSeconds)
-            Write-UpdateLog "Health check not ready (${elapsed}s elapsed): $($_.Exception.Message)" -Level WARN
-        }
-
-        Start-Sleep -Seconds $pollInterval
-    }
-
-    $service = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
-    Write-UpdateLog "Health check FAILED after ${HealthCheckTimeoutSeconds}s. Service status: $($service.Status)" -Level ERROR
-    return $false
 }
 
 #endregion
@@ -1022,7 +1123,8 @@ function Invoke-JellyfinUpdate {
             $updateNeeded = Compare-SemanticVersion -Installed $installedVersion -Latest $release.Version
             if (-not $updateNeeded) {
                 Write-UpdateLog "Already up to date: installed=$installedVersion, latest=$($release.Version)" -Level SUCCESS
-                return [int][ExitCode]::AlreadyUpToDate
+                $exitCode = [int][ExitCode]::AlreadyUpToDate
+                return $exitCode
             }
         }
 
@@ -1045,7 +1147,7 @@ function Invoke-JellyfinUpdate {
         }
 
         # -- Stop service --
-        if (-not (Stop-JellyfinService)) {
+        if (-not (Stop-JellyfinService -ServiceName $ServiceName)) {
             $exitCode = [ExitCode]::ServiceStopFailed
             return [int]$exitCode
         }
@@ -1062,7 +1164,7 @@ function Invoke-JellyfinUpdate {
         }
 
         # -- Start service --
-        if (-not (Start-JellyfinService)) {
+        if (-not (Start-JellyfinService -ServiceName $ServiceName)) {
             Write-UpdateLog 'Service failed to start after update, initiating rollback...' -Level ERROR
             Restore-FromBackup -BackupDir $backupDir
             $exitCode = [ExitCode]::RollbackPerformed
@@ -1137,6 +1239,23 @@ function Invoke-JellyfinUpdate {
                     "<br><b>Installed:</b> $(if ($installedVersion) { $installedVersion } else { 'unknown' })" +
                     "<br>Check logs: <b>$Script:LogFile</b>"
                 )
+        }
+        elseif ([int]$exitCode -eq [ExitCode]::AlreadyUpToDate)  {
+            # Check if plugins have been updated and restart service if so.
+            if(Test-PluginsUpdated) {
+                if (-not (Stop-JellyfinService -ServiceName $ServiceName)) {
+                    $exitCode = [ExitCode]::ServiceStopFailed
+                }
+                else {
+                    # Brief pause to ensure file handles are released
+                    Start-Sleep -Seconds 3
+
+                    if (-not (Start-JellyfinService -ServiceName $ServiceName)) {
+                        Write-UpdateLog 'Service failed to start after plugin restart request' -Level ERROR
+                        $exitCode = [ExitCode]::ServiceStartFailed
+                    }
+                }
+            }
         }
 
         Write-UpdateLog "Exit code: $exitCode ($([int]$exitCode))"
